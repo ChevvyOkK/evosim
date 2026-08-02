@@ -1,0 +1,4 @@
+[build]
+# MinGW's linker chokes on non-ASCII path segments (this repo lives under a
+# Cyrillic folder name), so keep build artifacts in an ASCII-only location.
+target-dir = "C:/Users/loket/.evosim-target"
