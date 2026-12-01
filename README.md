@@ -1,5 +1,9 @@
 # EvoSim
 
+![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white) ![WebAssembly](https://img.shields.io/badge/WebAssembly-654FF0?logo=webassembly&logoColor=white) ![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black) ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)
+
+**Демо:** https://evosim-chevvy-okda.vercel.app
+
 Симулятор искусственной жизни: существа с собственным «мозгом» (нейросеть, написанная
 с нуля) учатся находить еду и выживать через естественный отбор. Ядро симуляции написано
 на Rust и скомпилировано в WebAssembly; интерфейс — React + Canvas.
