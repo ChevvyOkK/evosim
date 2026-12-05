@@ -27,7 +27,7 @@ pub struct Food {
     pub alive: bool,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Stats {
     pub tick: u64,
     pub population: usize,
@@ -78,10 +78,7 @@ struct Decision {
     turn: f32,
     speed: f32,
     eaten_food: Option<usize>,
-    food_dist: Option<f32>,
-    /// Index of a nearby, energy-ready partner this creature may mate with
-    /// this tick. Only ever set on the lower-indexed side of a pair, so each
-    /// potential pairing is considered exactly once in pass 2.
+    /// Nearest eligible partner in the pre-movement snapshot.
     mate_with: Option<usize>,
 }
 
@@ -132,8 +129,12 @@ impl World {
     }
 
     fn build_food_tree(&self) -> QuadTree {
-        let mut tree =
-            QuadTree::new(self.width / 2.0, self.height / 2.0, self.width / 2.0, self.height / 2.0);
+        let mut tree = QuadTree::new(
+            self.width / 2.0,
+            self.height / 2.0,
+            self.width / 2.0,
+            self.height / 2.0,
+        );
         for (i, f) in self.foods.iter().enumerate() {
             if f.alive {
                 tree.insert(f.x, f.y, i);
@@ -143,8 +144,12 @@ impl World {
     }
 
     fn build_creature_tree(&self) -> QuadTree {
-        let mut tree =
-            QuadTree::new(self.width / 2.0, self.height / 2.0, self.width / 2.0, self.height / 2.0);
+        let mut tree = QuadTree::new(
+            self.width / 2.0,
+            self.height / 2.0,
+            self.width / 2.0,
+            self.height / 2.0,
+        );
         for (i, c) in self.creatures.iter().enumerate() {
             if c.alive {
                 tree.insert(c.x, c.y, i);
@@ -153,39 +158,26 @@ impl World {
         tree
     }
 
-    fn nearest_food(&self, tree: &QuadTree, x: f32, y: f32, radius: f32) -> Option<(usize, f32)> {
-        let mut candidates = Vec::new();
-        tree.query_radius(x, y, radius, &mut candidates);
-        candidates
-            .into_iter()
-            .filter(|&idx| self.foods[idx].alive)
-            .map(|idx| {
-                let dx = wrapped_delta(x, self.foods[idx].x, self.width);
-                let dy = wrapped_delta(y, self.foods[idx].y, self.height);
-                (idx, (dx * dx + dy * dy).sqrt())
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+    fn candidates(&self, tree: &QuadTree, x: f32, y: f32, radius: f32, out: &mut Vec<usize>) {
+        out.clear();
+        // Search periodic images only when the circle touches a world edge.
+        let xs = [x, x + self.width, x - self.width];
+        let ys = [y, y + self.height, y - self.height];
+        let x_crosses = [true, x < radius, x + radius >= self.width];
+        let y_crosses = [true, y < radius, y + radius >= self.height];
+        for (cx, x_used) in xs.into_iter().zip(x_crosses) {
+            for (cy, y_used) in ys.into_iter().zip(y_crosses) {
+                if x_used && y_used {
+                    tree.query_radius(cx, cy, radius, out);
+                }
+            }
+        }
     }
 
-    fn nearest_creature(
-        &self,
-        tree: &QuadTree,
-        x: f32,
-        y: f32,
-        radius: f32,
-        exclude: usize,
-    ) -> Option<(usize, f32)> {
-        let mut candidates = Vec::new();
-        tree.query_radius(x, y, radius, &mut candidates);
-        candidates
-            .into_iter()
-            .filter(|&idx| idx != exclude && self.creatures[idx].alive)
-            .map(|idx| {
-                let dx = wrapped_delta(x, self.creatures[idx].x, self.width);
-                let dy = wrapped_delta(y, self.creatures[idx].y, self.height);
-                (idx, (dx * dx + dy * dy).sqrt())
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+    fn distance_squared(&self, x: f32, y: f32, other_x: f32, other_y: f32) -> f32 {
+        let dx = wrapped_delta(x, other_x, self.width);
+        let dy = wrapped_delta(y, other_y, self.height);
+        dx * dx + dy * dy
     }
 
     fn build_inputs(
@@ -227,6 +219,7 @@ impl World {
 
         // Pass 1 (read-only): decide what every creature wants to do.
         let mut decisions: Vec<Option<Decision>> = Vec::with_capacity(original_len);
+        let mut candidates = Vec::new();
         for i in 0..original_len {
             if !self.creatures[i].alive {
                 decisions.push(None);
@@ -237,105 +230,140 @@ impl World {
                 (c.x, c.y, c.energy, c.genome.vision_range())
             };
 
-            let nearest_food = self.nearest_food(&food_tree, x, y, vision);
-            let nearest_creature = self.nearest_creature(&creature_tree, x, y, vision, i);
-            let inputs = self.build_inputs(x, y, vision, energy, nearest_food, nearest_creature);
+            let by_distance = |a: &(usize, f32), b: &(usize, f32)| {
+                a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+            };
+            self.candidates(&food_tree, x, y, vision, &mut candidates);
+            let nearest_food = candidates
+                .iter()
+                .map(|&id| {
+                    let food = &self.foods[id];
+                    (id, self.distance_squared(x, y, food.x, food.y))
+                })
+                .min_by(by_distance)
+                .map(|(id, d)| (id, d.sqrt()));
 
+            self.candidates(&creature_tree, x, y, vision, &mut candidates);
+            let nearby = candidates.iter().filter(|&&id| id != i).map(|&id| {
+                let other = &self.creatures[id];
+                (id, self.distance_squared(x, y, other.x, other.y))
+            });
+            let nearest_creature = nearby
+                .clone()
+                .min_by(by_distance)
+                .map(|(id, d)| (id, d.sqrt()));
+            let mate_with = if energy >= MATE_ENERGY_THRESHOLD {
+                nearby
+                    .filter(|&(id, d)| {
+                        d <= MATE_RADIUS * MATE_RADIUS
+                            && self.creatures[id].energy >= MATE_ENERGY_THRESHOLD
+                    })
+                    .min_by(by_distance)
+                    .map(|(id, _)| id)
+            } else {
+                None
+            };
+
+            let inputs = self.build_inputs(x, y, vision, energy, nearest_food, nearest_creature);
             let net = NeuralNet::from_weights(self.creatures[i].genome.weights());
             let [turn, throttle] = net.forward(&inputs);
-            let speed = ((throttle + 1.0) / 2.0).clamp(0.0, 1.0) * self.creatures[i].genome.max_speed();
-
+            let speed =
+                ((throttle + 1.0) / 2.0).clamp(0.0, 1.0) * self.creatures[i].genome.max_speed();
             let eat_radius = self.creatures[i].genome.size() + FOOD_RADIUS;
-            let (eaten_food, food_dist) = match nearest_food {
-                Some((idx, dist)) if dist <= eat_radius => (Some(idx), Some(dist)),
-                _ => (None, None),
-            };
-
-            // Only the lower-indexed side of a pair proposes mating, so a
-            // (nearest-neighbor) relationship is never double-counted.
-            let mate_with = match nearest_creature {
-                Some((j, dist))
-                    if j > i
-                        && dist <= MATE_RADIUS
-                        && energy >= MATE_ENERGY_THRESHOLD
-                        && self.creatures[j].energy >= MATE_ENERGY_THRESHOLD =>
-                {
-                    Some(j)
-                }
-                _ => None,
-            };
+            let eaten_food = nearest_food
+                .filter(|&(_, dist)| dist <= eat_radius)
+                .map(|(id, _)| id);
 
             decisions.push(Some(Decision {
                 turn: turn.clamp(-1.0, 1.0),
                 speed,
                 eaten_food,
-                food_dist,
                 mate_with,
             }));
         }
 
-        // Pass 2 (mutate): apply movement, metabolism, eating, reproduction, death.
-        let mut newborns: Vec<Creature> = Vec::new();
-        let mut eaten_food_indices: Vec<usize> = Vec::new();
-        let mut births = 0u64;
+        // Apply movement and food in stable entity order. A pellet can be claimed once.
         let mut deaths = 0u64;
-        let mut mated = vec![false; original_len];
-
-        for i in 0..original_len {
-            let Some(decision) = &decisions[i] else {
+        for (creature, decision) in self.creatures.iter_mut().zip(&decisions) {
+            let Some(decision) = decision else {
                 continue;
             };
 
-            self.creatures[i].angle += decision.turn * TURN_RATE * dt;
-            let angle = self.creatures[i].angle;
-            self.creatures[i].x = wrap(self.creatures[i].x + angle.cos() * decision.speed * dt, self.width);
-            self.creatures[i].y = wrap(self.creatures[i].y + angle.sin() * decision.speed * dt, self.height);
-            self.creatures[i].energy -= (BASE_METABOLISM + decision.speed * MOVE_COST_FACTOR) * dt;
-            self.creatures[i].age += dt;
+            creature.angle += decision.turn * TURN_RATE * dt;
+            creature.x = wrap(
+                creature.x + creature.angle.cos() * decision.speed * dt,
+                self.width,
+            );
+            creature.y = wrap(
+                creature.y + creature.angle.sin() * decision.speed * dt,
+                self.height,
+            );
+            creature.energy -= (BASE_METABOLISM + decision.speed * MOVE_COST_FACTOR) * dt;
+            creature.age += dt;
 
-            if let (Some(food_idx), Some(_)) = (decision.eaten_food, decision.food_dist) {
-                self.creatures[i].energy = (self.creatures[i].energy + FOOD_ENERGY).min(MAX_ENERGY);
-                eaten_food_indices.push(food_idx);
+            if let Some(food) = decision
+                .eaten_food
+                .map(|id| &mut self.foods[id])
+                .filter(|food| food.alive)
+            {
+                food.alive = false;
+                creature.energy = (creature.energy + FOOD_ENERGY).min(MAX_ENERGY);
             }
-
-            if let Some(j) = decision.mate_with {
-                // Guard against a third creature having already claimed
-                // either party this tick (e.g. two lower-indexed creatures
-                // both nearest to the same partner).
-                if !mated[i] && !mated[j] && self.creatures[j].alive {
-                    let child_genome = {
-                        let a = &self.creatures[i].genome;
-                        let b = &self.creatures[j].genome;
-                        a.crossover(b, &mut self.rng)
-                    };
-                    self.creatures[i].energy -= MATE_COST;
-                    self.creatures[j].energy -= MATE_COST;
-                    let child_angle = self.rng.range(0.0, std::f32::consts::TAU);
-                    let gen = self.creatures[i].generation.max(self.creatures[j].generation) + 1;
-                    let (cx, cy) = (self.creatures[i].x, self.creatures[i].y);
-                    newborns.push(Creature::new(cx, cy, child_angle, child_genome, gen));
-                    mated[i] = true;
-                    mated[j] = true;
-                    births += 1;
-                }
-            } else if self.creatures[i].energy >= REPRO_THRESHOLD {
-                self.creatures[i].energy -= REPRO_COST;
-                let child_genome = self.creatures[i].genome.reproduce(&mut self.rng);
-                let child_angle = self.rng.range(0.0, std::f32::consts::TAU);
-                let (cx, cy, gen) = (self.creatures[i].x, self.creatures[i].y, self.creatures[i].generation);
-                newborns.push(Creature::new(cx, cy, child_angle, child_genome, gen + 1));
-                births += 1;
-            }
-
-            if self.creatures[i].energy <= 0.0 || self.creatures[i].age > MAX_AGE_SECONDS {
-                self.creatures[i].alive = false;
+            if creature.energy <= 0.0 || creature.age > MAX_AGE_SECONDS {
+                creature.alive = false;
                 deaths += 1;
             }
         }
 
-        for idx in eaten_food_indices {
-            self.foods[idx].alive = false;
+        // Try pairs before solo reproduction and reserve both parents for this tick.
+        let mut newborns = Vec::new();
+        let mut mated = vec![false; original_len];
+        for (i, decision) in decisions.iter().enumerate() {
+            let Some(j) = decision.as_ref().and_then(|d| d.mate_with) else {
+                continue;
+            };
+            let eligible = |id: usize| {
+                !mated[id]
+                    && self.creatures[id].alive
+                    && self.creatures[id].energy >= MATE_ENERGY_THRESHOLD
+            };
+            if !eligible(i) || !eligible(j) {
+                continue;
+            }
+
+            let a = &self.creatures[i];
+            let b = &self.creatures[j];
+            let genome = a.genome.crossover(&b.genome, &mut self.rng);
+            let angle = self.rng.range(0.0, std::f32::consts::TAU);
+            newborns.push(Creature::new(
+                a.x,
+                a.y,
+                angle,
+                genome,
+                a.generation.max(b.generation) + 1,
+            ));
+            self.creatures[i].energy -= MATE_COST;
+            self.creatures[j].energy -= MATE_COST;
+            mated[i] = true;
+            mated[j] = true;
         }
+
+        for (creature, mated) in self.creatures.iter_mut().zip(mated) {
+            if creature.alive && !mated && creature.energy >= REPRO_THRESHOLD {
+                creature.energy -= REPRO_COST;
+                let genome = creature.genome.reproduce(&mut self.rng);
+                let angle = self.rng.range(0.0, std::f32::consts::TAU);
+                newborns.push(Creature::new(
+                    creature.x,
+                    creature.y,
+                    angle,
+                    genome,
+                    creature.generation + 1,
+                ));
+            }
+        }
+
+        let births = newborns.len() as u64;
         self.foods.retain(|f| f.alive);
 
         self.creatures.append(&mut newborns);
@@ -396,7 +424,9 @@ mod tests {
     fn solo_creature_reproduces_asexually_above_threshold() {
         let mut world = World::new(1000.0, 1000.0, 0, 1);
         let mut rng = Rng::new(2);
-        world.creatures.push(make_creature(500.0, 500.0, REPRO_THRESHOLD + 5.0, &mut rng));
+        world
+            .creatures
+            .push(make_creature(500.0, 500.0, REPRO_THRESHOLD + 5.0, &mut rng));
 
         world.step(0.001);
 
@@ -408,12 +438,26 @@ mod tests {
     fn two_nearby_well_fed_creatures_mate_instead_of_reproducing_solo() {
         let mut world = World::new(1000.0, 1000.0, 0, 3);
         let mut rng = Rng::new(4);
-        world.creatures.push(make_creature(500.0, 500.0, MATE_ENERGY_THRESHOLD + 5.0, &mut rng));
-        world.creatures.push(make_creature(505.0, 500.0, MATE_ENERGY_THRESHOLD + 5.0, &mut rng));
+        world.creatures.push(make_creature(
+            500.0,
+            500.0,
+            MATE_ENERGY_THRESHOLD + 5.0,
+            &mut rng,
+        ));
+        world.creatures.push(make_creature(
+            505.0,
+            500.0,
+            MATE_ENERGY_THRESHOLD + 5.0,
+            &mut rng,
+        ));
 
         world.step(0.001);
 
-        assert_eq!(world.creatures.len(), 3, "mating should add exactly one child");
+        assert_eq!(
+            world.creatures.len(),
+            3,
+            "mating should add exactly one child"
+        );
         assert_eq!(world.stats.births, 1);
         // Both parents should have paid ~MATE_COST (plus negligible metabolism at dt=0.001).
         assert!(world.creatures[0].energy < MATE_ENERGY_THRESHOLD + 5.0 - MATE_COST + 1.0);
@@ -424,12 +468,26 @@ mod tests {
     fn distant_well_fed_creatures_do_not_mate() {
         let mut world = World::new(1000.0, 1000.0, 0, 5);
         let mut rng = Rng::new(6);
-        world.creatures.push(make_creature(100.0, 100.0, MATE_ENERGY_THRESHOLD + 5.0, &mut rng));
-        world.creatures.push(make_creature(900.0, 900.0, MATE_ENERGY_THRESHOLD + 5.0, &mut rng));
+        world.creatures.push(make_creature(
+            100.0,
+            100.0,
+            MATE_ENERGY_THRESHOLD + 5.0,
+            &mut rng,
+        ));
+        world.creatures.push(make_creature(
+            900.0,
+            900.0,
+            MATE_ENERGY_THRESHOLD + 5.0,
+            &mut rng,
+        ));
 
         world.step(0.001);
 
-        assert_eq!(world.creatures.len(), 2, "creatures far apart should not produce a child");
+        assert_eq!(
+            world.creatures.len(),
+            2,
+            "creatures far apart should not produce a child"
+        );
         assert_eq!(world.stats.births, 0);
     }
 
@@ -437,8 +495,12 @@ mod tests {
     fn low_energy_creature_neither_mates_nor_reproduces() {
         let mut world = World::new(1000.0, 1000.0, 0, 7);
         let mut rng = Rng::new(8);
-        world.creatures.push(make_creature(500.0, 500.0, 20.0, &mut rng));
-        world.creatures.push(make_creature(505.0, 500.0, 20.0, &mut rng));
+        world
+            .creatures
+            .push(make_creature(500.0, 500.0, 20.0, &mut rng));
+        world
+            .creatures
+            .push(make_creature(505.0, 500.0, 20.0, &mut rng));
 
         world.step(0.001);
 
@@ -451,11 +513,111 @@ mod tests {
         let mut world = World::new(1000.0, 1000.0, 0, 9);
         let mut rng = Rng::new(10);
         // Energy at/below zero should be culled by the end of the tick.
-        world.creatures.push(make_creature(500.0, 500.0, 0.01, &mut rng));
+        world
+            .creatures
+            .push(make_creature(500.0, 500.0, 0.01, &mut rng));
 
         world.step(1.0); // a full second easily exceeds the tiny remaining energy
 
         assert_eq!(world.creatures.len(), 0);
         assert_eq!(world.stats.deaths, 1);
+    }
+
+    #[test]
+    fn a_pellet_feeds_only_one_creature() {
+        let mut world = World::new(900.0, 600.0, 0, 12);
+        world.foods = vec![Food {
+            x: 50.0,
+            y: 50.0,
+            alive: true,
+        }];
+        let mut rng = Rng::new(13);
+        world
+            .creatures
+            .push(make_creature(50.0, 50.0, 40.0, &mut rng));
+        world
+            .creatures
+            .push(make_creature(50.0, 50.0, 40.0, &mut rng));
+        world.step(0.001);
+        assert!(world.foods.is_empty());
+        assert!(world.creatures[0].energy > 70.0);
+        assert!(world.creatures[1].energy < 40.0);
+    }
+
+    #[test]
+    fn a_parent_cannot_mate_and_split_in_the_same_tick() {
+        let mut world = World::new(900.0, 600.0, 0, 14);
+        world.foods.clear();
+        let mut rng = Rng::new(15);
+        for x in [50.0, 55.0] {
+            world.creatures.push(make_creature(
+                x,
+                50.0,
+                REPRO_THRESHOLD + MATE_COST + 5.0,
+                &mut rng,
+            ));
+        }
+        world.step(0.001);
+        assert_eq!(world.stats.births, 1);
+        assert_eq!(world.creatures.len(), 3);
+    }
+
+    #[test]
+    fn food_and_mates_are_visible_across_wrapped_edges() {
+        let mut world = World::new(900.0, 600.0, 0, 16);
+        world.foods = vec![Food {
+            x: 899.0,
+            y: 599.0,
+            alive: true,
+        }];
+        let mut rng = Rng::new(17);
+        world.creatures.push(make_creature(
+            1.0,
+            1.0,
+            MATE_ENERGY_THRESHOLD + 5.0,
+            &mut rng,
+        ));
+        world.creatures.push(make_creature(
+            897.0,
+            598.0,
+            MATE_ENERGY_THRESHOLD + 5.0,
+            &mut rng,
+        ));
+        world.step(0.001);
+        assert!(world.foods.is_empty());
+        assert_eq!(world.stats.births, 1);
+    }
+
+    #[test]
+    fn a_seed_replays_the_same_world_for_six_hundred_ticks() {
+        let seed = 42;
+        let mut first = World::new(900.0, 600.0, 60, seed);
+        let mut replay = World::new(900.0, 600.0, 60, seed);
+        let other = World::new(900.0, 600.0, 60, seed + 1);
+        assert_ne!(
+            first.creatures[0].x.to_bits(),
+            other.creatures[0].x.to_bits()
+        );
+        for _ in 0..600 {
+            first.step(1.0 / 60.0);
+            replay.step(1.0 / 60.0);
+            assert_eq!(first.stats, replay.stats);
+            assert_eq!(
+                first.stats.population as u64,
+                60 + first.stats.births - first.stats.deaths
+            );
+        }
+        for (a, b) in first.creatures.iter().zip(&replay.creatures) {
+            assert_eq!(
+                [a.x, a.y, a.energy, a.angle, a.age].map(f32::to_bits),
+                [b.x, b.y, b.energy, b.angle, b.age].map(f32::to_bits)
+            );
+            assert_eq!(a.genome.weights(), b.genome.weights());
+            assert_eq!(a.generation, b.generation);
+        }
+        assert_eq!(first.foods.len(), replay.foods.len());
+        for (a, b) in first.foods.iter().zip(&replay.foods) {
+            assert_eq!([a.x, a.y].map(f32::to_bits), [b.x, b.y].map(f32::to_bits));
+        }
     }
 }

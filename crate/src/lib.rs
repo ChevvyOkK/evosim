@@ -11,6 +11,17 @@ use world::World as InnerWorld;
 
 const CREATURE_FIELDS: usize = 6; // x, y, angle, energy_norm, hue, size
 const FOOD_FIELDS: usize = 2; // x, y
+const TICKS_PER_SECOND: u32 = 60;
+
+#[wasm_bindgen]
+pub fn ticks_per_second() -> u32 {
+    TICKS_PER_SECOND
+}
+
+#[wasm_bindgen]
+pub fn model_version() -> u32 {
+    2
+}
 
 #[wasm_bindgen(start)]
 pub fn init_panic_hook() {
@@ -63,6 +74,10 @@ impl World {
 
     pub fn step(&mut self, dt: f32) {
         self.inner.step(dt);
+    }
+
+    pub fn step_fixed(&mut self) {
+        self.inner.step(1.0 / TICKS_PER_SECOND as f32);
     }
 
     /// Flattened [x, y, angle, energyNorm, hue, size] per creature, ready
